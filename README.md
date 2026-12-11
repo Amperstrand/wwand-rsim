@@ -510,6 +510,16 @@ Foxconn/Fibocom `AT^EFS`):
 | Quectel RM520N-GL (MBIM, GL-X3000) | Smartmouse USB on a PC over SSH, through the QMI-over-MBIM passthrough | card only (a test card without service there; 431 commands, identity read) |
 | | the Chateau's Huawei E392 over SSH, APDU over QMI UIM | works (registered, connected with the card's own APN; no data with that SIM's plan) |
 | Quectel RG502Q-EA (QMI, NR7101) | the Chateau's RG650E over SSH (its eUICC, and a plain UICC), SIM Access and APDU | works **only while it runs on physical slot 1** (2026-11-21): on slot 2 it powers the remote card down 7 s after its first SELECT, for ever. The plugin now switches it to the remote card's slot for the session and back after (host-tested; on the hardware so far with `sim_slot '1'` set by hand) |
+| | a phone's card over Bluetooth SAP, via a PC next to the phone | **card only, identity read, PIN entered, registered HOME** (a Pixel 10, 2026-11-21) — see the note below on why this is not a data path |
+
+**A phone's card is not an internet path for the router.** `bt:` lends a
+*card*, not the phone's data connection: the client modem authenticates on
+the phone's subscription and registers on the network itself, and the
+phone keeps no network of its own meanwhile. So it helps when the phone's
+SIM is the subscription you want the router to use — not when you want the
+router to reach the internet *through* the phone. For that the phone
+shares its connection, as a Wi-Fi hotspot or a USB/Bluetooth PAN, which is
+a plain uplink and nothing in this repository is involved.
 
 **The client's physical slot.** A session first puts the modem on the
 physical slot its remote card is offered on (`rsim_slot`, default 1) and
@@ -531,7 +541,7 @@ modems without the passthrough; other Qualcomm modems are untested.
 | `wbsm:` WB Electronics Smartmouse USB | on a PC (Vodafone card) | card only (that SIM is inactive) |
 | `phoenix:` Phoenix serial reader | simulated card only | not HW-tested |
 | `pcsc:` PC/SC reader | simulated card only | not HW-tested |
-| `bt:` phone, SIM Access Profile | Galaxy S20 FE, Galaxy A5 (2016) | card only (inactive SIMs; root, the init network namespace) |
+| `bt:` phone, SIM Access Profile | Galaxy S20 FE, Galaxy A5 (2016); a Pixel 10 to an NR7101/RG502Q-EA | card only (inactive SIMs); the Pixel 10 read its card, entered its PIN and registered HOME (2026-11-21) — root, the init network namespace |
 | `at:` a modem wwand does not manage | Huawei E392 PC UI port, Samsung S20 USB modem | both refuse `AT+CSIM` (CME 4 / Samsung's AT lock) — refused at open, with the reason |
 | `modem:` sponsor on this router | Huawei E392 (QMI) | works, APDU (automatic) |
 | `wwand:` modem on another wwand router | Quectel RG502Q (SIM Access), MeiG SLM770A-R on NCM (APDU over `AT+CSIM`) | works |
