@@ -12,6 +12,24 @@ import { eq, ok, done } from './lib/check.uc';
 
 let rsim = require('wwand.plugins.rsim');
 
+// the core's card-identity interface (daemon.uc deps.reader_card), on the
+// modem object each instance's modem_of hands out
+{
+	let create0 = rsim.create;
+
+	rsim.create = (d) => create0({
+		reader_card: (ref, card) => {
+			let m = d.modem_of?.(ref)?.modem;
+
+			if (!m)
+				return false;
+			m.reader_card = card;
+			return true;
+		},
+		...d,
+	});
+}
+
 // one modem object per name, like the daemon's: the plugin tells a restarted
 // modem by a different object, so a stub handing out a fresh one per call
 // would look like a modem restarting on every look
@@ -260,7 +278,8 @@ function fake_reader(card)
 					ans = r.card.hang ? null : { ok: true, data: r.card.answer(req.data) };
 
 				if (ans)
-					uloop.timer((req.op == 'power_up') ? (r.card.up_delay ?? 0) : 0,
+					uloop.timer((req.op == 'power_up') ? (r.card.up_delay ?? 0)
+						: (req.op == 'tpdu') ? (r.card.tpdu_delay ?? 0) : 0,
 						() => on_line(sprintf('%J', ans)));
 			},
 			close: () => { r.closed++; },
@@ -280,11 +299,22 @@ const ATR = '3B9F96801FC78031A073BE21136743200718000001A5';
 
 let card_model = () => ({
 	present: true, atr: ATR, hang: false,
-	answer: (d) => (substr(d, 0, 10) == 'A0A4000002') ? '9F17' : '9000',
+	// SELECT MF / SELECT 2FE2 answer 9000 by default; READ BINARY (the
+	// power-up EF-ICCID read) answers an ICCID: 98 10 21 43 ... swaps to
+	// 89011234567890123421 (10 swapped BCD bytes, no length byte) — the
+	// marker publishes once, later power-ups skip it
+	answer: (d) => (substr(d, 0, 10) == 'A0A4000002') ? '9F17'
+		: (d == '00B000000A') ? '981021436587092143129000'
+		: '9000',
 });
 
 let changes = [];
+let MK_LEDGER = '/tmp/test-rsim-pin-ledger-mk.json';
 let mk = (reader, client_of, t, more) => rsim.create({
+	// the refusal ledger: a per-run path, so the suite never touches
+	// /etc and a refusal in one scenario cannot silence the next run
+	pin_ledger: MK_LEDGER,
+	...(more ?? {}),
 	...(more ?? {}),
 	log: (l, m) => null,
 	sim_changed: (ref, why) => push(changes, why),
@@ -351,8 +381,11 @@ const EXT = { rsim_reader: 'phoenix:/dev/ttyUSB0' };
 	eq(rsim.hexs(answers[0].args.response), '9F17', 'session: with what the card said, 9Fxx included (the modem does GET RESPONSE)');
 	eq(answers[0].args.info, { total: 2, offset: 0 }, 'session: in one segment');
 	eq(answers[0].args.status, 0, 'session: status success');
-	eq(map(filter(reader.lines, (l) => l.op == 'tpdu'), (l) => l.data), [ 'A0A40000023F00', 'A0C0000017' ],
-	   'session: the TPDUs reach the card unchanged');
+	eq(map(filter(reader.lines, (l) => l.op == 'tpdu'), (l) => l.data),
+	   [ '00A4000C023F00', '00A4000C022FE2', '00B000000A', '00A4000C022F00', '00B2010400', '00A4000C023F00', 'A0A40000023F00', 'A0C0000017' ],
+	   'session: the TPDUs reach the card unchanged (the first six are the power-up identity read)');
+	eq(modem_obj('m0').reader_card?.iccid, '89011234567890123421',
+	   'session: the card\'s ICCID, read through the reader at power-up — the identity the core adopts');
 
 	client.fire('APDU_IND', { slot: 2, apdu_id: 13, command: rsim.bytes('A0F2000016') });
 	run_for(20);
@@ -402,6 +435,205 @@ const EXT = { rsim_reader: 'phoenix:/dev/ttyUSB0' };
 	   'card change: and again once the modem has its own card back');
 	changes = [];
 	eq(reader.closed, 1, 'leave: the helper is closed');
+}
+
+// --- the channel-read ICCID: decoded the way EF-ICCID is laid out -------------
+//
+// EF-ICCID is 10 swapped BCD bytes with no length byte, 'F'-padded. A first
+// decode dropped digits 1-2 and kept the F — on a real card the per-card PIN
+// binding never matched (HW-found 2026-11-21) — and a SELECT that failed after
+// a power cycle let the READ answer from another file and overwrite a good
+// identity (HW-found 2026-11-22). The fixture above holds 98 10 21 43 ..., the
+// card 89011234567890123421; the other shapes run on their own modems (the read
+// happens once per modem).
+{
+	// the read happens once the modem connects to the offered card
+	let chans = (answer) => {
+		let logs = [];
+		let t = { now: 1000 };
+		let reader = fake_reader({ ...card_model(), answer: answer });
+		let client = fake_client();
+		let p = rsim.create({
+			pin_ledger: MK_LEDGER,
+			log: (l, m) => push(logs, l + ': ' + m),
+			sim_changed: () => null,
+			open_helper: reader.open_helper,
+			helper_path: '/usr/lib/wwand/rsim-card',
+			modem_of: (ref) => ({ modem: modem_obj(ref) }),
+			qmi_client: (ref, schema, cb) => cb(null, client),
+			qmi_release: (ref, c) => null,
+			now: () => t.now,
+		});
+		let connect = (ref) => {
+			p.tick(ref, EXT);
+			run_for(20);
+			client.fire('CONNECT_IND', { slot: 1 });
+			run_for(20);
+		};
+
+		return { logs: logs, reader: reader, connect: connect };
+	};
+
+	// a 19-digit card: digits 1-2 are the card's own, the F padding is gone
+	let a = chans((d) => (d == '00B000000A') ? '984405214365870921F39000' : '9000');
+
+	a.connect('mi19');
+	eq(modem_obj('mi19').reader_card?.iccid, '8944501234567890123',
+		'EF-ICCID: 98 44 05 21 43 65 87 09 21 F3 is 8944501234567890123');
+
+	// a SELECT that failed: the READ answers from whatever file is current,
+	// which is not an identity
+	let b = chans((d) => (d == '00A4000C022FE2') ? '6A82'
+			: (d == '00B000000A') ? '70FE29A1ACC0000000009000' : '9000');
+
+	b.connect('mfail');
+	eq(modem_obj('mfail').reader_card?.iccid, null,
+		'EF-ICCID: a failed SELECT publishes nothing');
+	eq(length(filter(b.logs, (m) => index(m, 'channel-read ICCID') >= 0)), 0,
+		'EF-ICCID: ...and the log does not claim one');
+
+	// every step answers 9000, but the bytes are not BCD digits
+	let c = chans((d) => (d == '00B000000A') ? '70FE29A1ACC0000000009000' : '9000');
+
+	c.connect('mgarb');
+	eq(modem_obj('mgarb').reader_card?.iccid, null,
+		'EF-ICCID: bytes that are not an ICCID publish nothing');
+	eq(length(filter(c.logs, (m) => index(m, 'warn: rsim mgarb: the EF-ICCID read answered something that is not an ICCID') >= 0)), 1,
+		'EF-ICCID: ...and the log says so, once');
+
+	// a known identity (the reader's info event) is not read again
+	let known = { iccid: '8944000000000000001', imsi: null };
+	let d = chans(card_model().answer);
+
+	modem_obj('mknown').reader_card = known;
+	d.connect('mknown');
+	eq(filter(d.reader.lines, (l) => l.op == 'tpdu'), [],
+		'EF-ICCID: no file operation goes to a card whose identity is known');
+	eq(modem_obj('mknown').reader_card?.iccid, known.iccid,
+		'EF-ICCID: the known identity stays');
+
+	// the IMSI: EF-DIR names the applications, the USIM's AID opens EF-IMSI.
+	// Record 1 is the ISIM (skipped) and asks for its length the T=0 way
+	// (6C), the IMSI comes with a 61 (GET RESPONSE). 08 29 26 10 21 43 65 87
+	// 09: length 8, parity nibble 9, digits 262011234567890 (TS 31.102 4.2.2)
+	let USIM = 'A0000000871002FF49FF0589000000FF';
+	let ISIM = 'A0000000871004FFFFFFFF8906190000';
+	let imsi_card = (pin_on) => (d) => (d == '00B000000A') ? '981021436587092143129000'
+		: (d == '00B2010400') ? '6C14'
+		: (d == '00B2010414') ? '61124F10' + ISIM + '9000'
+		: (d == '00B2020400') ? '61124F10' + USIM + '9000'
+		: (d == '00B0000009') ? (pin_on ? '6982' : '6109')
+		: (d == '00C0000009') ? '0829261021436587099000'
+		: '9000';
+	let e = chans(imsi_card(false));
+
+	e.connect('mimsi');
+	eq(modem_obj('mimsi').reader_card, { iccid: '89011234567890123421', imsi: '262011234567890' },
+		'EF-IMSI: read through the USIM named in EF-DIR, published with the ICCID');
+	eq(map(filter(e.reader.lines, (l) => l.op == 'tpdu'), (l) => l.data),
+		[ '00A4000C023F00', '00A4000C022FE2', '00B000000A', '00A4000C022F00',
+		  '00B2010400', '00B2010414', '00B2020400', '00A4040C10' + USIM,
+		  '00A4000C026F07', '00B0000009', '00C0000009', '00A4000C023F00' ],
+		'EF-IMSI: EF-DIR record by record (6C followed), the ADF by AID, 6F07, GET RESPONSE, MF again');
+	eq(length(filter(e.logs, (m) => index(m, 'IMSI 26201…') >= 0)), 1,
+		'EF-IMSI: the log shows only MCC and MNC');
+
+	// a card with its PIN on refuses the IMSI until the PIN is verified
+	let f = chans(imsi_card(true));
+
+	f.connect('mpin');
+	eq(modem_obj('mpin').reader_card, { iccid: '89011234567890123421', imsi: null },
+		'EF-IMSI: a PIN-protected IMSI (6982) leaves it out; the ICCID is published');
+	eq(f.reader.lines[length(f.reader.lines) - 1]?.data, '00A4000C023F00',
+		'EF-IMSI: ...and the MF is selected again at the end');
+
+	// a label (tag 50) before the AID is still a USIM template; an IMSI whose
+	// type nibble is not 001 is not taken
+	let g = chans((d) => (d == '00B000000A') ? '981021436587092143129000'
+		: (d == '00B2010400') ? '611A50045553494D4F10' + USIM + '9000'
+		: (d == '00B0000009') ? '0822261021436587099000'
+		: '9000');
+
+	g.connect('mlabel');
+	ok(length(filter(g.reader.lines, (l) => l.data == '00A4040C10' + USIM)) == 1,
+		'EF-DIR: the AID is found behind a label object');
+	eq(modem_obj('mlabel').reader_card?.imsi, null,
+		'EF-IMSI: a first nibble that is not type 001 with its parity is not an IMSI');
+}
+
+// --- the channel-read ICCID and the modem: one basic channel, one at a time ------
+//
+// The modem's APDUs and the read share the card's basic channel, whose current
+// file is one per channel. Offered the card before the read is done, the
+// modem's first SELECT could land between our SELECT 2FE2 and READ BINARY (the
+// READ then answers from the modem's file), and ours would move the modem's.
+{
+	let wire = [];
+	let reader = fake_reader({ ...card_model(), tpdu_delay: 10,
+		answer: (d) => { push(wire, 'card:' + d); return card_model().answer(d); } });
+	let client = fake_client({ wire: wire });
+	let p = rsim.create({
+		pin_ledger: MK_LEDGER,
+		log: () => null,
+		sim_changed: () => null,
+		open_helper: reader.open_helper,
+		helper_path: '/usr/lib/wwand/rsim-card',
+		modem_of: (ref) => ({ modem: modem_obj(ref) }),
+		qmi_client: (ref, schema, cb) => cb(null, client),
+		qmi_release: (ref, c) => null,
+		now: () => 1000,
+	});
+
+	client.tag = 'modem';
+	p.tick('mrace', EXT);
+	run_for(20);
+	client.fire('CONNECT_IND', { slot: 1 });
+	// an APDU the modem sends while the read is still running (a modem
+	// that does not wait for the ATR, or a stale one): it waits its turn
+	run_for(5);
+	client.fire('APDU_IND', { slot: 1, apdu_id: 1, command: rsim.bytes('A0A40000027F20') });
+	run_for(100);
+
+	let cards = filter(wire, (w) => substr(w, 0, 5) == 'card:');
+	let last_read = index(wire, 'card:00B000000A') + 1;
+
+	eq(slice(cards, 0, 7), [ 'card:00A4000C023F00', 'card:00A4000C022FE2', 'card:00B000000A', 'card:00A4000C022F00', 'card:00B2010400', 'card:00A4000C023F00', 'card:A0A40000027F20' ],
+	   'EF-ICCID read: SELECT MF, SELECT 2FE2, READ BINARY, SELECT MF again — and the modem APDU sent meanwhile only after them');
+	ok(index(wire, 'modem:5') > last_read,
+	   'EF-ICCID read: the card reaches the modem (its ATR) only once the read is done');
+	eq(modem_obj('mrace').reader_card?.iccid, '89011234567890123421',
+	   'EF-ICCID read: ...and the identity is the card\'s');
+	p.stop?.();
+}
+
+// --- a core without the card-identity interface ----------------------------------
+// The modem object is the daemon's: without deps.reader_card the identity is
+// not written onto it from here; the log says once what is missing.
+{
+	let logs = [];
+	let reader = fake_reader(card_model());
+	let client = fake_client();
+	let p = rsim.create({
+		reader_card: null,
+		pin_ledger: MK_LEDGER,
+		log: (l, m) => push(logs, l + ': ' + m),
+		sim_changed: () => null,
+		open_helper: reader.open_helper,
+		helper_path: '/usr/lib/wwand/rsim-card',
+		modem_of: (ref) => ({ modem: modem_obj(ref) }),
+		qmi_client: (ref, schema, cb) => cb(null, client),
+		qmi_release: (ref, c) => null,
+		now: () => 1000,
+	});
+
+	p.tick('mnoseam', EXT);
+	run_for(20);
+	client.fire('CONNECT_IND', { slot: 1 });
+	run_for(60);
+	client.fire('CARD_RESET_IND', { slot: 1 });
+	run_for(60);
+	eq(modem_obj('mnoseam').reader_card, null, 'no deps.reader_card: the daemon\'s modem object is left alone');
+	eq(length(filter(logs, (m) => index(m, 'no deps.reader_card') >= 0)), 1, 'no deps.reader_card: ...and the log says so, once');
 }
 
 // --- review findings (Codex, 2026-09-26) ------------------------------------------
@@ -755,8 +987,9 @@ function sap_donor(log)
 
 	eq(filter(donor.sent, (x) => x.name == 'SAP_CONNECTION'), [], 'apdu donor: no SIM Access link');
 	ok(length(filter(donor.sent, (x) => x.name == 'GET_ATR')) >= 1, 'apdu donor: the ATR the donor reports');
-	eq(rsim.hexs(filter(donor.sent, (x) => x.name == 'SEND_APDU')[0]?.args?.apdu), 'A0B0000002',
-	   'apdu donor: the command goes through SEND_APDU unchanged');
+	eq(map(filter(donor.sent, (x) => x.name == 'SEND_APDU'), (x) => rsim.hexs(x.args?.apdu)),
+	   [ '00A4000C023F00', '00A4000C022FE2', '00B000000A', '00A4000C023F00', 'A0B0000002' ],
+	   'apdu donor: the command goes through SEND_APDU unchanged (after the power-up EF-ICCID read)');
 	eq(rsim.hexs(filter(target.sent, (x) => x.name == 'APDU')[0]?.args?.response), '9000',
 	   'apdu donor: and its answer back to the target');
 }
@@ -805,7 +1038,9 @@ function sap_donor(log)
 		target.fire('APDU_IND', { slot: 1, apdu_id: 9, command: rsim.bytes('A0B0000002') });
 		run_for(50);
 
-		eq(at_log, [ 'AT+CSIM=10,"A0B0000002"' ], sprintf('at donor (%s): the command goes over AT+CSIM', variant));
+		eq(at_log, [ 'AT+CSIM=14,"00A4000C023F00"', 'AT+CSIM=14,"00A4000C022FE2"', 'AT+CSIM=10,"00B000000A"', 'AT+CSIM=14,"00A4000C023F00"',
+		             'AT+CSIM=10,"A0B0000002"' ],
+		   sprintf('at donor (%s): the command goes over AT+CSIM (after the power-up EF-ICCID read)', variant));
 		eq(rsim.hexs(filter(target.sent, (x) => x.name == 'APDU')[0]?.args?.response), '9000',
 		   sprintf('at donor (%s): and its answer back to the target', variant));
 	}
@@ -1421,7 +1656,9 @@ let off_ext = { rsim_fallback: 'local' };
 
 			let ans = filter(target.sent, (x) => x.name == 'APDU');
 
-			eq(sent, [ 'AT+CSIM=14,"00A40004023F00"' ], 'NCM donor, auto: the command goes over AT+CSIM');
+			eq(sent, [ 'AT+CSIM=14,"00A4000C023F00"', 'AT+CSIM=14,"00A4000C022FE2"', 'AT+CSIM=10,"00B000000A"', 'AT+CSIM=14,"00A4000C023F00"',
+			           'AT+CSIM=14,"00A40004023F00"' ],
+			   'NCM donor, auto: the command goes over AT+CSIM (after the power-up EF-ICCID read)');
 			eq(rsim.hexs(ans[0]?.args?.response), '9000', 'NCM donor, auto: ...and its answer back to the target');
 		}
 		else {
@@ -1694,6 +1931,415 @@ let off_ext = { rsim_fallback: 'local' };
 	run_for(20);
 	eq(length(filter(reader.lines, (l) => l.op == 'tpdu')) - before, 1,
 	   'stale commands: a card inserted meanwhile — the command queued for the old one is dropped');
+}
+
+// --- the card's PIN, entered once when the card is offered ---------------------------
+// The shape the wwand#80 review asked for, plugin-side: AT+CPIN? over the core's
+// modem_at once the modem has the card; AT+CPIN="<pin>" ONCE per card power-up,
+// latched before the command leaves; a refusal never again this session;
+// deps.retry_sim once the card took it.
+{
+	fs.unlink(MK_LEDGER);
+	let t = { now: 1000 };
+	let at = [], resumed = [];
+	let cpin_state = 'SIM PIN', cpin_ok = true;
+	let reader = fake_reader(card_model());
+	let client = fake_client();
+	let p = mk(reader, (ref, schema, cb) => cb(null, client), t, {
+		pin_settle_ms: 20, pin_ask_wait_ms: 20,
+		modem_at: (ref, cmd, cb) => {
+			push(at, cmd);
+
+			if (cmd == 'AT+CPIN?')
+				return cb(null, { lines: [ sprintf('+CPIN: %s', cpin_state), 'OK' ] });
+
+			cb(cpin_ok ? null : { error: 'cme', code: 16 }, cpin_ok ? { lines: [ 'OK' ] } : null);
+		},
+		retry_sim: (ref) => push(resumed, ref),
+	});
+
+	p.tick('m0', { ...EXT, pincode: '2345' });
+	run_for(20);
+	client.fire('CONNECT_IND', { slot: 1 });
+	run_for(50);
+
+	eq(at, [ 'AT+CPIN?', 'AT+CPIN="2345"' ], 'pin: offered, and SIM PIN -> the configured PIN entered, once');
+	eq(resumed, [ 'm0' ], 'pin: ...and the core asked to resume the modem that had waited for the card');
+
+	// a card power cycle genuinely re-arms the card's PIN: one fresh entry
+	at = [];
+	client.fire('CARD_RESET_IND', { slot: 1 });
+	run_for(50);
+	eq(at, [ 'AT+CPIN?', 'AT+CPIN="2345"' ], 'pin: a power cycle offers the card again -> one fresh entry');
+
+	// READY: nothing of ours to enter
+	cpin_state = 'READY';
+	at = [];
+	client.fire('CARD_RESET_IND', { slot: 1 });
+	run_for(50);
+	eq(at, [ 'AT+CPIN?' ], 'pin: a READY card is only asked');
+
+	// a PUK is never touched: the attempts are spent, unblocking is the
+	// operator's
+	cpin_state = 'SIM PUK';
+	at = [];
+	client.fire('CARD_RESET_IND', { slot: 1 });
+	run_for(50);
+	eq(at, [ 'AT+CPIN?' ], 'pin: a PUK card is sent nothing but the question');
+
+	// an unreadable PIN state: the question repeats a few times, then stops —
+	// never answered by entering anything blind
+	cpin_state = '';
+	at = [];
+	client.fire('CARD_RESET_IND', { slot: 1 });
+	run_for(150);
+	eq(at, [ 'AT+CPIN?', 'AT+CPIN?', 'AT+CPIN?' ], 'pin: no +CPIN answer -> asked three times, nothing entered');
+
+	// a refused entry (a wrong PIN) burns its attempt and latches: this
+	// power cycle's entry goes out — and is refused
+	cpin_state = 'SIM PIN';
+	cpin_ok = false;
+	at = [];
+	client.fire('CARD_RESET_IND', { slot: 1 });
+	run_for(50);
+	eq(at, [ 'AT+CPIN?', 'AT+CPIN="2345"' ], 'pin: the entry of its power cycle is sent — and refused');
+	at = [];
+	client.fire('CARD_RESET_IND', { slot: 1 });
+	run_for(50);
+	eq(at, [], 'pin: ...then never again this session, not even the question');
+	at = [];
+	client.fire('CARD_RESET_IND', { slot: 1 });
+	run_for(50);
+	eq(at, [], 'pin: ...nor after another');
+
+	// nothing configured: the card is asked (the question costs nothing),
+	// its PIN is never guessed
+	{
+		let at2 = [], logs2 = [];
+		let reader2 = fake_reader(card_model());
+		let client2 = fake_client();
+		let p2 = rsim.create({
+			pin_settle_ms: 20, pin_ask_wait_ms: 20, pin_ledger: MK_LEDGER,
+			log: (l, m) => push(logs2, m),
+			sim_changed: () => null,
+			open_helper: reader2.open_helper, helper_path: '/usr/lib/wwand/rsim-card',
+			modem_of: (ref) => ({ modem: modem_obj(ref) }),
+			qmi_client: (ref, schema, cb) => cb(null, client2),
+			qmi_release: (ref, c) => { c.released = true; },
+			now: () => 5000,
+			modem_at: (ref, cmd, cb) => {
+				push(at2, cmd);
+				cb(null, { lines: [ '+CPIN: SIM PIN', 'OK' ] });
+			},
+		});
+
+		p2.tick('m9', EXT);
+		run_for(20);
+		client2.fire('CONNECT_IND', { slot: 1 });
+		run_for(50);
+		eq(at2, [ 'AT+CPIN?' ], 'pin: no pincode configured -> asked, nothing entered');
+		ok(length(filter(logs2, (m) => index(m, 'none is configured for it') >= 0)) == 1,
+		   'pin: ...and the log says what is missing');
+	}
+}
+
+// --- the refusal ledger: a refused (card, PIN) pair is never tried again -----------
+// The reboot case is the one that bricks cards: a session-scoped latch resets
+// with every restart, and each restart spends one of the card's three attempts
+// on the same wrong PIN. The ledger persists the refusal, keyed by the card's
+// ICCID (the power-up EF-ICCID read supplies it here).
+{
+	let LED = '/tmp/test-rsim-pin-ledger.json';
+
+	fs.unlink(LED);
+	fs.unlink(MK_LEDGER);
+
+	let mkp = (t0, more) => {
+		let r = { at: [], logs: [], cpin: 'SIM PIN', ok: true,
+			reader: fake_reader(card_model()), client: fake_client() };
+
+		r.p = rsim.create({
+			pin_settle_ms: 20, pin_ask_wait_ms: 20, pin_ledger: LED,
+			log: (l, m) => push(r.logs, m),
+			sim_changed: () => null,
+			open_helper: r.reader.open_helper, helper_path: '/usr/lib/wwand/rsim-card',
+			modem_of: (ref) => ({ modem: modem_obj(ref) }),
+			qmi_client: (ref, schema, cb) => cb(null, r.client),
+			qmi_release: (ref, c) => { c.released = true; },
+			now: () => t0.now,
+			modem_at: (ref, cmd, cb) => {
+				push(r.at, cmd);
+
+				if (cmd == 'AT+CPIN?')
+					return cb(null, { lines: [ sprintf('+CPIN: %s', r.cpin), 'OK' ] });
+
+				cb(r.ok ? null : { error: 'cme', code: 16 }, r.ok ? { lines: [ 'OK' ] } : null);
+			},
+			retry_sim: () => null,
+			...(more ?? {}),
+		});
+
+		return r;
+	};
+
+	// one refusal, persisted
+	let a = mkp({ now: 1000 });
+	a.ok = false;
+	a.p.tick('m0', { ...EXT, pincode: '2345' });
+	run_for(20);
+	a.client.fire('CONNECT_IND', { slot: 1 });
+	run_for(60);
+
+	eq(a.at, [ 'AT+CPIN?', 'AT+CPIN="2345"' ], 'ledger: the session sends its one entry — and the card refuses it');
+	let led = json(fs.readfile(LED) ?? '{}');
+	ok(led['89011234567890123421']?.pin == '2345', 'ledger: the refusal is persisted, keyed by the card\'s ICCID');
+	eq(fs.stat(LED)?.mode & 0077, 0, 'ledger: the file holding the PIN is readable by its owner only');
+	ok(!fs.access(LED + '.new'), 'ledger: ...written in full before it replaces the old one');
+	ok(length(filter(a.logs, (m) => index(m, 'never tried again') >= 0)) == 1,
+	   'ledger: ...and the log says so, with the way out');
+
+	// THE REBOOT CASE: a fresh instance, the same ledger — the question may
+	// be asked, the PIN is never sent again
+	let b = mkp({ now: 9000 });
+	b.p.tick('m0', { ...EXT, pincode: '2345' });
+	run_for(20);
+	b.client.fire('CONNECT_IND', { slot: 1 });
+	run_for(60);
+
+	eq(b.at, [ 'AT+CPIN?' ], 'ledger: after a restart, the refused PIN is never sent again');
+	let row = b.p.status('m0', { ...EXT, pincode: '2345' });
+	ok(row?.level == 'error' && index(row?.text ?? '', 'pin-clear') >= 0,
+	   'ledger: the status row says the card refused the pin, and how to clear it');
+
+	// the operator fixes the pin: the CHANGED pair gets exactly one chance
+	b.p.tick('m0', { ...EXT, pincode: '9999' });
+	b.client.fire('CARD_RESET_IND', { slot: 1 });
+	run_for(60);
+	eq(b.at, [ 'AT+CPIN?', 'AT+CPIN?', 'AT+CPIN="9999"' ], 'ledger: a changed pin re-arms one fresh entry');
+	ok(json(fs.readfile(LED) ?? '{}')['89011234567890123421'] == null,
+	   'ledger: the successful entry forgets the old refusal');
+
+	// the card's own binding wins: a wwand_sim section with a pincode is
+	// entered INSTEAD of the modem-wide one — one card's pin never reaches
+	// another card
+	let c = mkp({ now: 20000 }, { sim_sections: () => ({
+		// a section of another card of the same issuer: its pin is not this card's
+		wwsim_8901123456: { iccid: '8901123456', pincode: '4444' },
+		wwsim_89011234567890123421: { iccid: '89011234567890123421', pincode: '1111' },
+	}) });
+	c.p.tick('m0', { ...EXT, pincode: '2345' });
+	run_for(20);
+	c.client.fire('CONNECT_IND', { slot: 1 });
+	run_for(60);
+	eq(filter(c.at, (x) => substr(x, 0, 8) == 'AT+CPIN='), [ 'AT+CPIN="1111"' ],
+	   'ledger: the card\'s wwand_sim pincode is entered, not the modem-wide one');
+
+	// only another card of the issuer has a section: its pin never reaches
+	// this card (a 10-digit prefix is about one issuer) — the modem-wide one does
+	{
+		fs.unlink(LED);
+		let e = mkp({ now: 30000 }, { sim_sections: () => ({ wwsim_x: { iccid: '8901123456', pincode: '4444' } }) });
+		e.p.tick('m0', { ...EXT, pincode: '2345' });
+		run_for(20);
+		e.client.fire('CONNECT_IND', { slot: 1 });
+		run_for(60);
+		eq(filter(e.at, (x) => substr(x, 0, 8) == 'AT+CPIN='), [ 'AT+CPIN="2345"' ],
+		   'pin binding: a section whose iccid is only a prefix of the card\'s is not the card\'s');
+		e.p.stop?.();
+	}
+
+	// the explicit way back in: pin_clear
+	c.ok = false;
+	c.client.fire('CARD_RESET_IND', { slot: 1 });
+	run_for(60);
+	eq(json(fs.readfile(LED) ?? '{}')['89011234567890123421']?.pin, '1111',
+	   'ledger: the refused card-bound pin is persisted too');
+	let cleared = null;
+	c.p.ops.pin_clear('m0', { ...EXT, pincode: '2345' }, {}, (e, r2) => { cleared = r2; });
+	ok(cleared?.ok == true && +cleared?.cleared >= 1, 'ledger: pin_clear answers');
+	eq(json(fs.readfile(LED) ?? '{}'), {}, 'ledger: ...and empties the ledger');
+	c.ok = true;
+	c.client.fire('CARD_RESET_IND', { slot: 1 });
+	run_for(60);
+	eq(filter(c.at, (x) => substr(x, 0, 8) == 'AT+CPIN='), [ 'AT+CPIN="1111"', 'AT+CPIN="1111"', 'AT+CPIN="1111"' ],
+	   'ledger: after pin-clear the configured pin is tried again — once per power-up, as always (success, refusal, retry)');
+
+	// the one-shot force vouches past the ledger — and is consumed by the
+	// one entry it buys
+	let d = mkp({ now: 40000 });
+	d.ok = false;
+	d.p.tick('m0', { ...EXT, pincode: '2345' });
+	run_for(20);
+	d.client.fire('CONNECT_IND', { slot: 1 });
+	run_for(60);
+	eq(d.at, [ 'AT+CPIN?', 'AT+CPIN="2345"' ], 'ledger: (d) the first refusal');
+	d.at = [];
+
+	d.p.ops.pin_force('m0', { ...EXT, pincode: '2345' }, {}, (e, r2) => { cleared = r2; });
+	d.client.fire('CARD_RESET_IND', { slot: 1 });
+	run_for(60);
+	eq(d.at, [ 'AT+CPIN?', 'AT+CPIN="2345"' ], 'ledger: pin-force buys exactly one entry past the refusal');
+	d.at = [];
+	d.client.fire('CARD_RESET_IND', { slot: 1 });
+	run_for(60);
+	eq(d.at, [], 'ledger: ...and is spent: the session latches, the next power-up sends nothing');
+
+	fs.unlink(LED);
+}
+
+// --- the ledger holds refusals only ---------------------------------------------
+// The ledger blocks a (card, PIN) pair across reboots, so only an answer that
+// says the CARD refused the PIN may go in: CME 16, CME 12 (that refusal spent
+// the last attempt), or a VERIFY carrying our PIN answered 63Cx in the APDU
+// stream. A timeout or a bare ERROR may never have reached the card — written
+// as a refusal, the right PIN would stay blocked for good.
+{
+	let LED = '/tmp/test-rsim-pin-ledger-only.json';
+
+	let run = (answer, opts) => {
+		fs.unlink(LED);
+
+		let r = { at: [], logs: [] };
+		let card = card_model();
+
+		card.answer = (d) => (substr(d, 0, 4) == '0020' && length(d) > 10) ? '63C2'
+			: card_model().answer(d);
+		r.reader = fake_reader(card);
+		r.client = fake_client();
+		r.p = rsim.create({
+			pin_settle_ms: 20, pin_ask_wait_ms: 20, pin_ledger: LED,
+			log: (l, m) => push(r.logs, l + ': ' + m),
+			sim_changed: () => null,
+			open_helper: r.reader.open_helper, helper_path: '/usr/lib/wwand/rsim-card',
+			modem_of: (ref) => ({ modem: modem_obj(ref) }),
+			qmi_client: (ref, schema, cb) => cb(null, r.client),
+			qmi_release: (ref, c) => null,
+			now: () => 1000,
+			modem_at: (ref, cmd, cb) => {
+				push(r.at, cmd);
+
+				if (cmd == 'AT+CPIN?')
+					return cb(null, { lines: [ '+CPIN: SIM PIN', 'OK' ] });
+
+				// the modem's own VERIFY with the PIN, through the card,
+				// before its AT answer comes back
+				if (opts?.verify)
+					r.client.fire('APDU_IND', { slot: 1, apdu_id: 77, command: rsim.bytes('002000010832333435FFFFFFFF') });
+				uloop.timer(20, () => cb(answer, null));
+			},
+			retry_sim: () => null,
+		});
+		r.p.tick('m0', { ...EXT, pincode: opts?.pin ?? '2345' });
+		run_for(20);
+		r.client.fire('CONNECT_IND', { slot: 1 });
+		run_for(80);
+		r.led = json(fs.readfile(LED) ?? '{}');
+		r.client.fire('CARD_RESET_IND', { slot: 1 });
+		run_for(60);
+
+		return r;
+	};
+	let entries = (r) => filter(r.at, (x) => substr(x, 0, 8) == 'AT+CPIN=');
+	let refused = (r) => r.led['89011234567890123421']?.pin == '2345';
+
+	let a = run({ error: 'timeout' });
+	ok(!refused(a), 'ledger only: a timeout is not a refusal — nothing persisted');
+	eq(entries(a), [ 'AT+CPIN="2345"' ], 'ledger only: ...but not entered again this session');
+	ok(length(filter(a.logs, (m) => index(m, 'outcome is unknown') >= 0)) == 1,
+	   'ledger only: ...and the log says the outcome is unknown');
+
+	let b = run({ error: 'ERROR' });
+	ok(!refused(b), 'ledger only: a bare ERROR (a modem that wants another syntax) is not a refusal');
+
+	let c = run({ error: 'cme', code: '3' });
+	ok(!refused(c), 'ledger only: CME 3 (operation not allowed) is not a refusal');
+
+	let d = run({ error: 'cme', code: '12' });
+	ok(refused(d), 'ledger only: CME 12 (PUK required after the entry) is one');
+
+	let e = run({ error: 'cme', code: '16' });
+	ok(refused(e), 'ledger only: CME 16 (incorrect password) is one');
+
+	let f = run({ error: 'ERROR' }, { verify: true });
+	ok(refused(f), 'ledger only: a bare ERROR with our VERIFY answered 63Cx by the card is one');
+
+	let f2 = run({ error: 'ERROR' }, { verify: true, pin: '9876' });
+	ok(!(f2.led['89011234567890123421']?.pin), 'ledger only: a VERIFY of ANOTHER pin answered 63Cx is not a refusal of ours');
+
+	let g = run(null, { pin: '23"45' });
+	eq(entries(g), [], 'pin syntax: a configured PIN that is not 4-8 digits is never put into an AT command');
+
+	fs.unlink(LED);
+}
+
+// --- the card-side retry guard: 63Cn read from the card's own VERIFY answers ---
+// The count the card itself reports guards the entry: a PIN1 burned elsewhere
+// (63C1 = one attempt left) is not entered — and a PIN2 (fixed dialing) refusal
+// says nothing about PIN1's counter, so it must NOT block (the P2 filter).
+{
+	let LED = '/tmp/test-rsim-pin-guard.json';
+
+	fs.unlink(LED);
+
+	let mk_guard = (t0, card) => {
+		let r = { at: [], logs: [], cpin: 'SIM PIN', ok: true,
+			reader: fake_reader(card), client: fake_client() };
+
+		r.p = rsim.create({
+			pin_settle_ms: 20, pin_ask_wait_ms: 20, pin_ledger: LED,
+			log: (l, m) => push(r.logs, m),
+			sim_changed: () => null,
+			open_helper: r.reader.open_helper, helper_path: '/usr/lib/wwand/rsim-card',
+			modem_of: (ref) => ({ modem: modem_obj(ref) }),
+			qmi_client: (ref, schema, cb) => cb(null, r.client),
+			qmi_release: (ref, c) => { c.released = true; },
+			now: () => t0.now,
+			modem_at: (ref, cmd, cb) => {
+				push(r.at, cmd);
+
+				if (cmd == 'AT+CPIN?')
+					return cb(null, { lines: [ sprintf('+CPIN: %s', r.cpin), 'OK' ] });
+
+				cb(r.ok ? null : { error: 'cme', code: 16 }, r.ok ? { lines: [ 'OK' ] } : null);
+			},
+			retry_sim: () => null,
+		});
+
+		return r;
+	};
+
+	// a card whose VERIFY answers 63C1 (one attempt left), whatever P2 it names
+	let burned = () => {
+		let base = card_model();
+
+		return { ...base, answer: (d) => (substr(d, 2, 2) == '20') ? '63C1' : base.answer(d) };
+	};
+
+	// a PIN1 VERIFY burned elsewhere: the entry is refused here, with the way out
+	let g1 = mk_guard({ now: 1000 }, burned());
+	g1.p.tick('m0', { ...EXT, pincode: '2345' });
+	run_for(20);
+	g1.client.fire('CONNECT_IND', { slot: 1 });
+	run_for(10);
+	g1.client.fire('APDU_IND', { slot: 1, apdu_id: 50, command: rsim.bytes('00200001083132333435363738') });
+	run_for(60);
+
+	eq(g1.at, [ 'AT+CPIN?' ], 'guard: one PIN attempt left on the card -> asked, not entered');
+	ok(length(filter(g1.logs, (m) => index(m, 'attempts remaining') >= 0)) == 1,
+	   'guard: ...and the log says so, with pin-force as the way out');
+
+	// a PIN2 (fixed dialing) VERIFY burned: PIN1's counter is untouched
+	let g2 = mk_guard({ now: 9000 }, burned());
+	g2.p.tick('m0', { ...EXT, pincode: '2345' });
+	run_for(20);
+	g2.client.fire('CONNECT_IND', { slot: 1 });
+	run_for(10);
+	g2.client.fire('APDU_IND', { slot: 1, apdu_id: 51, command: rsim.bytes('00200081083132333435363738') });
+	run_for(60);
+
+	eq(g2.at, [ 'AT+CPIN?', 'AT+CPIN="2345"' ], 'guard: a refused PIN2 does not block the PIN1 entry');
+
+	fs.unlink(LED);
 }
 
 // --- review round: races and leftovers ----------------------------------------------

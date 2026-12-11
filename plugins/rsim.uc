@@ -1608,12 +1608,13 @@ function create(deps)
 	};
 	let read_modems = deps.modem_sections ?? (() => load_network('wwand_modem'));
 	let read_readers = deps.readers ?? (() => load_network('wwand_simreader'));
+	let read_sims = deps.sim_sections ?? (() => load_network('wwand_sim'));
 	let conf_cache = null, conf_stamp = null;
 	let conf = () => {
 		let st = config_stamp();
 
 		if (conf_cache == null || st == null || st !== conf_stamp) {
-			conf_cache = { modems: read_modems() ?? {}, readers: read_readers() ?? {} };
+			conf_cache = { modems: read_modems() ?? {}, readers: read_readers() ?? {}, sims: read_sims() ?? {} };
 			conf_stamp = st;
 		}
 
@@ -1621,6 +1622,7 @@ function create(deps)
 	};
 	let modem_sections = () => conf().modems;
 	let readers = () => conf().readers;
+	let sim_sections = () => conf().sims;
 
 	// ext -> { cfg } (null cfg: no remote SIM) or { error } for a modem that
 	// names a reader which is not there or cannot work
@@ -1659,6 +1661,107 @@ function create(deps)
 
 	// per modem: the session with the modem and the card
 	let sessions = {};
+	// the configured PIN per modem (option pincode on its wwand_modem),
+	// refreshed by every tick — the card's, entered at most once per card
+	// power-up (pin_offer below)
+	let pins = {};
+
+	// A refused PIN is never tried again — PERSISTENTLY, per card and per
+	// PIN. The card's counter is a one-way ratchet (three wrong CHV1
+	// entries end in PUK, and only a correct entry resets it; the count is
+	// not even readable over AT on every firmware — the RG502Q answers
+	// AT+CPINR with ERROR), and the manager world stores no PIN to enter
+	// at all: ModemManager and oFono expose explicit SendPin-style calls
+	// and read the counters from the card. This plugin chooses to enter a
+	// CONFIGURED one (a headless router has nobody to ask), so it owes the
+	// choice a memory: after a refusal, that (card, PIN) pair is refused
+	// forever — across daemon restarts, reboots and new sessions — until
+	// the PIN configured for that card changes, or the operator clears
+	// the ledger (`wwandctl rsim <modem> pin-clear`). Without this, every
+	// reboot would quietly spend another of the card's three attempts.
+	// Keyed by the card's ICCID where it is known (the reader's info
+	// event, or the power-up EF-ICCID read), else by the reader it came
+	// through. The file holds the refused PIN — the same secret the
+	// config already carries, on the same box, root-readable like it.
+	// The rule, for any automation that sends a credential: bind the
+	// credential to the identity it belongs to (pin_of below), latch the
+	// attempt before it leaves (pin_done, set before the command runs),
+	// and remember refusals across restarts (this ledger).
+	let PIN_LEDGER = deps.pin_ledger ?? '/etc/wwand/rsim/pin-refused';
+	let pin_ledger = null;
+
+	let pin_ledger_of = () => {
+		if (pin_ledger == null) {
+			try { pin_ledger = json(fs.readfile(PIN_LEDGER) ?? '') ?? {}; }
+			catch (e) { pin_ledger = {}; }
+
+			if (type(pin_ledger) != 'object')
+				pin_ledger = {};
+		}
+
+		return pin_ledger;
+	};
+
+	let pin_ledger_save = () => {
+		// the ledger's own directory (mkdir of an existing dir answers
+		// EEXIST — tolerate it)
+		try { fs.mkdir(replace(PIN_LEDGER, /\/[^/]*$/, '')); } catch (e) { }
+
+		// it holds the refused PIN, the same secret as the config: readable
+		// by root only, like /etc/config/network on OpenWrt. Made private
+		// while still empty, then renamed over the old one, so no reader
+		// ever sees it with the umask's 0644 or half written
+		let tmp = PIN_LEDGER + '.new';
+
+		try {
+			// created 0600 (open's third argument; chmod again for a .new
+			// left over with another mode)
+			let f = fs.open(tmp, 'w', 0600);
+
+			if (!f || !fs.chmod(tmp, 0600))
+				die(fs.error());
+			if (f.write(sprintf('%J', pin_ledger_of())) == null || !f.close())
+				die(fs.error());
+			if (!fs.rename(tmp, PIN_LEDGER))
+				die(fs.error());
+		}
+		catch (e) {
+			// never leave the secret behind in a half-written file
+			fs.unlink(tmp);
+			log('warn', sprintf('rsim: the refused-PIN ledger could not be written (%s) — the pair is refused for this session only', e));
+		}
+	};
+
+	// The digits of an ICCID — the ledger's key for a card
+	let iccid_digits = (v) => replace(sprintf('%s', v ?? ''), /[^0-9]/g, '');
+
+	// The PIN for the card this modem is being offered: the card's own
+	// first — a `wwand_sim` section (the same per-card settings the core
+	// matches for its local unlock) carries a pincode bound to that ICCID,
+	// so one card's PIN is never offered to another (a stored PIN reaching
+	// the wrong SIM is a real failure of the tooling elsewhere:
+	// openwrt/packages#28540). The modem-wide `pincode` stays the
+	// fallback for cards without a section of their own.
+	//
+	// Matched the way the core matches its sections (modem_common
+	// match_sim_override): the section's `option iccid`, the whole number,
+	// a trailing F tolerated. A prefix match would bind a section to every
+	// card that starts with its digits — ten of them are about one issuer
+	// — and the plugin and the core would disagree on which section a card
+	// is.
+	let pin_of = (s) => {
+		let norm = (v) => replace(uc(sprintf('%s', v ?? '')), /F+$/, '');
+		let id = norm(s.card_iccid);
+
+		if (id != '')
+			for (let name, sec in sim_sections())
+				if (sec?.iccid != null && norm(sec.iccid) == id)
+					return sec.pincode
+						? { pin: sprintf('%s', sec.pincode), from: sprintf('wwand_sim %s', name) }
+						: (pins[s.ref] ? { pin: sprintf('%s', pins[s.ref]), from: 'pincode' } : null);
+
+		return pins[s.ref] ? { pin: sprintf('%s', pins[s.ref]), from: 'pincode' } : null;
+	};
 	// per modem: the session whose teardown is still in flight. Its
 	// card-removed / connection-unavailable reach the modem asynchronously,
 	// so a new session started meanwhile would be withdrawn by the old one's
@@ -1991,6 +2094,15 @@ function create(deps)
 		ref: ref, cfg: cfg, key: sprintf('%J', cfg),
 		state: 'starting',     // starting | waiting | connected | powered | failed
 		rpc: null, client: null, atr: null, card_gen: 0,
+		// the card's ICCID as known from the reader (the info event, or the
+		// power-up EF-ICCID read) — the identity a configured PIN binds to
+		// and the refusal ledger is keyed by
+		card_iccid: null,
+		// the PIN dance's latch: pin_epoch counts card power-ups (each one
+		// may re-arm the card's PIN), pin_done the epoch it last entered
+		// the PIN for, pin_bad a refusal (a wrong PIN) — never again then
+		pin_epoch: 0, pin_done: null, pin_bad: false, pin_force: false, pin_count: null,
+		modem_had: false,      // the modem took the card at least once
 		apdus: 0, last_sw: null, last_error: null, since: now(),
 		queue: [], busy: false,
 	});
@@ -2055,11 +2167,222 @@ function create(deps)
 			}, { no_recovery: true });
 	};
 
+	// The identity of the card this modem runs remotely, published through
+	// the core's card-identity interface (deps.reader_card): the core's
+	// unlock and identity reads (sim.uc) adopt it for a card that never
+	// appears in the modem's own UIM slots. Never written onto the modem
+	// object from here — that object is the daemon's, and its shape is the
+	// core's to change. A core without the interface (older than
+	// ddimension/wwand#97) gets no identity, and says so once.
+	let card_seam_missing = false;
+	let publish_card = (ref, card) => {
+		if (deps.reader_card)
+			return deps.reader_card(ref, card);
+
+		if (card != null && !card_seam_missing) {
+			card_seam_missing = true;
+			log('err', 'rsim: this wwand cannot take a remote card\'s identity (it has no deps.reader_card) — update wwand');
+		}
+
+		return false;
+	};
+
+	// The PIN entry for the card this modem runs remotely — the half of the
+	// PIN story the core deliberately has none of (ddimension/wwand#80: PIN
+	// entry belongs in the plugin). The card never appears in the modem's
+	// UIM slots, so the core's unlock cannot offer the configured pincode to
+	// it; the modem's own SIM manager asks on its AT layer, which the core's
+	// modem_at dep reaches.
+	//
+	// ONCE, by design, per card power-up: every entry attempt burns one of
+	// the card's three attempts and the third ends in PUK — so the entry is
+	// latched BEFORE the command leaves (an answer that never comes back may
+	// still have reached the card), a refused entry (a wrong PIN) is never
+	// repeated for the life of the session, and only the QUESTION (AT+CPIN?,
+	// which burns nothing) is asked again, a few times, while it fails to
+	// answer. A card power cycle genuinely re-arms the card's PIN and allows
+	// one fresh entry — a power cycle is not an error, it is the card being
+	// offered again ("once, with no retry on any error that may have reached
+	// the card"). A PUK the plugin never touches: that is the operator's to
+	// unblock, off-router.
+	let PIN_SETTLE = +(deps.pin_settle_ms ?? 5000);
+	let PIN_ASK_WAIT = +(deps.pin_ask_wait_ms ?? 5000);
+	let PIN_ASKS = 3;
+
+	let ask;
+	ask = (s, epoch, tries) => {
+		// the session moved on: a later card power-up owns the next ask,
+		// a completed or refused entry ends the dance (a pin-force vouches
+		// past a refusal of THIS session too)
+		if (s.state == 'failed' || s.pin_epoch != epoch || s.pin_done == epoch || (s.pin_bad && !s.pin_force))
+			return;
+
+		// CPIN? answers the modem's SIM manager, which holds the card only
+		// once the modem connected: wait for that, quietly (no AT traffic)
+		if (!s.modem_had)
+			return uloop.timer(PIN_ASK_WAIT, () => ask(s, epoch, tries));
+
+		if (!deps.modem_at)
+			return;
+
+		deps.modem_at(s.ref, 'AT+CPIN?', (e, r) => {
+			if (s.state == 'failed' || s.pin_epoch != epoch || s.pin_done == epoch || s.pin_bad)
+				return;
+
+			let st = null;
+
+			for (let l in (r?.lines ?? [])) {
+				let m = match(l, /^\+CPIN:\s*(.+?)\s*$/);
+
+				if (m) {
+					st = trim(m[1]) || null;
+					break;
+				}
+			}
+
+			if (e || st == null) {
+				// the question burnt nothing; asked again a few times, then
+				// left alone — never answered by entering anything blind
+				if (++tries < PIN_ASKS)
+					return uloop.timer(PIN_ASK_WAIT, () => ask(s, epoch, tries));
+
+				return log('warn', sprintf('rsim %s: the card\'s PIN state stayed unreadable (%s) — nothing entered', s.ref, e?.error ?? 'no +CPIN answer'));
+			}
+
+			if (st != 'SIM PIN') {
+				// READY, PH-NET PIN, ...: nothing of ours to enter. A PUK
+				// means the attempts are spent already; only its operator
+				// can unblock the card, never this router
+				if (st == 'SIM PUK')
+					log('err', sprintf('rsim %s: the card asks for its PUK — not entered; the card must be unblocked off-router', s.ref));
+				return;
+			}
+
+			// The card's own retry count — read from the VERIFY (INS 20)
+			// responses in the reader's APDU stream. A fresh card answers
+			// 63C3 (three remaining); one burned elsewhere shows 63C2 or
+			// less. The operator's one-shot pin-force overrides this.
+			if (!s.pin_force && s.pin_count != null && s.pin_count < 3) {
+				return log('err', sprintf('rsim %s: the card%s reports %d PIN attempts remaining — not entering (burned elsewhere?); wwandctl rsim %s pin-force to override',
+					s.ref, s.card_iccid ? sprintf(' %s…', substr(iccid_digits(s.card_iccid), 0, 6)) : '', s.pin_count, s.ref));
+			}
+
+			let p = pin_of(s);
+
+			if (!p) {
+				// the card asks for a PIN and none is bound to it: say so
+				// and touch nothing — a PIN we do not have is never guessed
+				return log('err', sprintf('rsim %s: the card%s asks for its PIN and none is configured for it — not entered (a wwand_sim section or option pincode)',
+					s.ref, s.card_iccid ? sprintf(' %s…', substr(iccid_digits(s.card_iccid), 0, 6)) : ''));
+			}
+
+			// the ledger key: the card where it is known, else the reader
+			// it came through (an identity-less relay)
+			let key = iccid_digits(s.card_iccid) || sprintf('reader:%s', s.cfg.reader);
+			let refused = pin_ledger_of()[key];
+
+			// a refused (card, PIN) pair is never tried again — not by this
+			// session, not by the next one, not after a reboot. The session
+			// latch stays UNSET: the block is per (card, pin), so a pin
+			// that CHANGES gets its own one chance on the next power-up.
+			// The operator's one-shot pin-force vouches past this too.
+			if (refused?.pin == p.pin && !s.pin_force)
+				return log('err', sprintf('rsim %s: the card%s asks for its PIN and the configured one was REFUSED before — not tried again; fix the pin, then `wwandctl rsim %s pin-clear`',
+					s.ref, s.card_iccid ? sprintf(' %s…', substr(iccid_digits(s.card_iccid), 0, 6)) : '', s.ref));
+
+			// The one-shot force: the operator explicitly asked for this
+			// entry despite the guards (retry count, ledger). Consumed
+			// HERE — where an entry is actually about to leave — so a
+			// force that never reaches a send is not spent.
+			if (s.pin_force) {
+				s.pin_force = false;
+				log('notice', sprintf('rsim %s: pin-force — the operator asked for this entry despite the guards', s.ref));
+			}
+
+			// the configured PIN changed since the refusal: the refused
+			// pair is gone, the new one gets its one chance
+			if (refused) {
+				delete pin_ledger_of()[key];
+				pin_ledger_save();
+			}
+
+			// 27.007 types <pin> as a string: quoted is the portable form.
+			// Digits only — anything else in the config would end up inside
+			// an AT command line
+			if (!match(p.pin, /^[0-9]{4,8}$/))
+				return log('err', sprintf('rsim %s: the configured PIN (%s) is not 4-8 digits — not entered', s.ref, p.from));
+
+			// ONE entry, latched before the command leaves: whatever comes
+			// back — OK, a refusal, nothing — this card power-up is done
+			s.pin_done = epoch;
+			s.pin_entering = true;
+			s.pin_verify_refused = false;
+			// what a VERIFY carrying this PIN sends: its digits in ASCII,
+			// 'FF'-padded to 8 bytes (ETSI TS 102 221 9.5.1)
+			s.pin_verify_data = substr(hexs(map(split(p.pin, ''), (c) => ord(c))) + 'FFFFFFFFFFFFFFFF', 0, 16);
+			deps.modem_at(s.ref, sprintf('AT+CPIN="%s"', p.pin), (e2) => {
+				s.pin_entering = false;
+
+				if (e2) {
+					// whatever it was, not again this session: the entry may
+					// have reached the card
+					s.pin_bad = true;
+
+					// The card REFUSED it: CME 16 (incorrect password), CME 12
+					// (the refusal spent the last attempt: PUK required), or
+					// a VERIFY with our PIN answered 63Cx in the APDU stream.
+					// Only that goes into the ledger, which blocks the pair
+					// across reboots. A timeout, CME 3/14 or a bare ERROR (a
+					// modem that wants another syntax) may never have reached
+					// the card: recorded as refused, the right PIN would stay
+					// blocked for good
+					let refusal = (e2.error == 'cme' && (+e2.code == 16 || +e2.code == 12)) || s.pin_verify_refused;
+
+					if (!refusal)
+						return log('warn', sprintf('rsim %s: the PIN entry failed (%s) — the outcome is unknown; not tried again until the card is offered anew',
+							s.ref, (e2.error == 'cme') ? sprintf('CME %s', e2.code) : e2.error));
+
+					let l = pin_ledger_of();
+
+					l[key] = { pin: p.pin, at: now(), count: +(l[key]?.count ?? 0) + 1 };
+					pin_ledger_save();
+
+					return log('err', sprintf('rsim %s: the card%s REFUSED the configured PIN (%s) — never tried again; fix the pin, then `wwandctl rsim %s pin-clear`',
+						s.ref, s.card_iccid ? sprintf(' %s…', substr(iccid_digits(s.card_iccid), 0, 6)) : '',
+						(e2.error == 'cme') ? sprintf('CME %s', e2.code) : 'VERIFY 63Cx', s.ref));
+				}
+
+				log('notice', sprintf('rsim %s: the card\'s PIN entered (AT+CPIN)', s.ref));
+
+				// this pair is good; forget any older refusal of it
+				if (pin_ledger_of()[key]) {
+					delete pin_ledger_of()[key];
+					pin_ledger_save();
+				}
+
+				// a modem that had stopped for want of a usable card takes
+				// it from here (the core's dep; a modem mid-init ignores it)
+				deps.retry_sim?.(s.ref);
+			}, 10000);
+		}, 10000);
+	};
+
+	let pin_offer = (s) => {
+		let epoch = s.pin_epoch = +(s.pin_epoch ?? 0) + 1;
+
+		// the modem's SIM manager needs a moment with the card before its
+		// PIN state is there to ask about
+		uloop.timer(PIN_SETTLE, () => ask(s, epoch, 0));
+	};
+
 	// the card's ATR to the modem, after it (re)powered or reset the card
 	// Every card operation the modem asks for supersedes the ones before it:
 	// a power-up still on its way when a power-down (or a disconnect) comes
 	// in must not answer afterwards with an ATR the modem no longer wants.
 	// The helper runs them in order; `card_gen` decides whose answer counts.
+	// forward: card_up holds the modem's APDUs while its ICCID read runs
+	let pump_apdu;
+
 	let card_up = (s, op) => {
 		let gen = ++s.card_gen;
 
@@ -2082,16 +2405,212 @@ function create(deps)
 			s.card_failed = null;
 			s.state = 'powered';
 			s.powered_at ??= now();
-			log('notice', sprintf('rsim %s: card %s, ATR %s', s.ref,
-				(op == 'reset') ? 'reset' : 'powered up', s.atr));
-			event(s, EV_CARD_RESET, { atr: bytes(s.atr) });
+
+			// A reader that sends no info event (a phone relay, the BT
+			// helper) gives the card no identity, and without one the core
+			// never adopts the card: the modem stays REGISTERING with an
+			// empty identity. The ICCID is read through the channel then.
+			let m = deps.modem_of?.(s.ref)?.modem;
+			let card = m?.reader_card ?? { iccid: null, imsi: null };
+
+			// the card's identity for this session: already published (the
+			// reader's info event, an earlier session of the same reader),
+			// or the channel read below fills it
+			s.card_iccid ??= (card.iccid != null) ? sprintf('%s', card.iccid) : null;
+
+			publish_card(s.ref, card);
+
+			// the card goes to the modem only once the read is done: the
+			// modem's APDUs and ours share the card's basic channel, whose
+			// current file is one per channel — a modem SELECT landing
+			// between our SELECT and READ would make the READ answer from
+			// the modem's file, and ours would move the modem's
+			let offer = () => {
+				// a card power-up is the offering the PIN rule keys on (the
+				// card re-arms its PIN each time); nothing configured -> a no-op
+				pin_offer(s);
+
+				log('notice', sprintf('rsim %s: card %s, ATR %s', s.ref,
+					(op == 'reset') ? 'reset' : 'powered up', s.atr));
+				event(s, EV_CARD_RESET, { atr: bytes(s.atr) });
+			};
+
+			if (card.iccid != null)
+				return offer();
+
+			// SELECT MF, SELECT EF-ICCID (2FE2), READ BINARY 10, then
+			// SELECT MF again: a selected DF has no current EF (ISO/IEC
+			// 7816-4 7.1.1), so the modem finds the card as an ATR leaves
+			// it. Each step must answer 9000: after a card power cycle a
+			// SELECT can fail, and a READ then answers from whatever file
+			// was current — such a read once replaced a good identity
+			// (HW-found 2026-11-22).
+			let gone = () => s.state == 'failed' || s.card_gen != gen;
+			let found = { iccid: null, imsi: null };
+			let finish = () => {
+				// only this read's hold: a later power-up runs its own
+				if (s.reading == gen)
+					s.reading = null;
+				if (gone())
+					return pump_apdu(s);
+
+				if (found.iccid != null) {
+					publish_card(s.ref, { iccid: found.iccid, imsi: found.imsi ?? card.imsi ?? null });
+					s.card_iccid = found.iccid;
+					log('notice', sprintf('rsim %s: channel-read ICCID %s%s (through the reader)', s.ref, found.iccid,
+						(found.imsi != null) ? sprintf(', IMSI %s…', substr(found.imsi, 0, 5)) : ''));
+				}
+
+				offer();
+				pump_apdu(s);
+			};
+
+			// one command; cb(body) on 9000, cb(null, sw) otherwise. The
+			// two T=0 procedure answers are followed once: 6Cxx (Le wrong,
+			// xx the right one: ISO/IEC 7816-3 10.3.3) repeats the command
+			// with xx, 61xx fetches the answer with GET RESPONSE.
+			let tx;
+
+			tx = (apdu, cb, followed) => s.rpc.call({ op: 'tpdu', data: apdu }, (e, r) => {
+				if (gone())
+					return finish();
+				if (e)
+					return cb(null, null);
+
+				let d = uc(r?.data ?? '');
+				let sw = substr(d, -4);
+
+				// only a command that is just a header and Le (case 2,
+				// ISO/IEC 7816-4 5.1): one with data must not lose it
+				if (!followed && substr(sw, 0, 2) == '6C' && length(apdu) == 10)
+					return tx(substr(apdu, 0, 8) + substr(sw, 2, 2), cb, true);
+				if (!followed && substr(sw, 0, 2) == '61')
+					return tx('00C00000' + substr(sw, 2, 2), cb, true);
+
+				cb((sw == '9000') ? substr(d, 0, length(d) - 4) : null, sw);
+			});
+
+			let mf_again = () => tx('00A4000C023F00', () => finish());
+
+			// EF-IMSI (6F07) lives in the USIM application, so the read
+			// needs its AID first: EF-DIR (2F00, under the MF) holds one
+			// record per application, a 61 template with the AID in tag
+			// 4F (ETSI TS 102 221 13.1); the USIM's starts A0000000871002
+			// (TS 101 220 annex E). The IMSI is then read like any EF. A
+			// card with its PIN on answers that READ with 6982 (security
+			// status not satisfied) until the PIN is verified — the ICCID
+			// is published without it, as before.
+			let read_imsi;
+
+			read_imsi = (rec) => tx(sprintf('00B2%02X0400', rec), (body) => {
+				// the 61 template's objects one by one (short lengths: a
+				// template is at most a few dozen bytes), the AID is tag 4F
+				let id = null;
+
+				if (body != null && substr(body, 0, 2) == '61') {
+					let end = 4 + hex(substr(body, 2, 2)) * 2;
+
+					for (let o = 4; o + 4 <= end && o + 4 <= length(body); ) {
+						let tag = substr(body, o, 2), n = hex(substr(body, o + 2, 2)) * 2;
+
+						if (tag == '4F') {
+							id = (n >= 14 && o + 4 + n <= length(body)) ? substr(body, o + 4, n) : null;
+							break;
+						}
+						o += 4 + n;
+					}
+				}
+
+				if (id == null || substr(id, 0, 14) != 'A0000000871002')
+					return (length(body ?? '') > 0 && rec < 4) ? read_imsi(rec + 1) : mf_again();
+
+				tx(sprintf('00A4040C%02X%s', length(id) / 2, id), (b1) => {
+					if (b1 == null)
+						return mf_again();
+
+					tx('00A4000C026F07', (b2) => {
+						if (b2 == null)
+							return mf_again();
+
+						tx('00B0000009', (b3) => {
+							// TS 31.102 4.2.2: a length byte, then the
+							// digits in swapped BCD; the first nibble
+							// is the parity/type, not a digit
+							let l = (b3 != null && length(b3) >= 18) ? hex(substr(b3, 0, 2)) : 0;
+
+							if (l >= 1 && l <= 8) {
+								let raw = substr(b3, 2, l * 2), digits = '';
+
+								for (let i = 0; i < length(raw); i += 2)
+									digits += substr(raw, i + 1, 1) + substr(raw, i, 1);
+
+								// the type is 001 (IMSI) with the parity bit above
+								// it: 1 for an even, 9 for an odd number of digits
+								let pty = substr(digits, 0, 1);
+
+								digits = replace(substr(digits, 1), /F+$/, '');
+
+								if ((pty == '1' || pty == '9') && match(digits, /^[0-9]{6,15}$/) &&
+								    (length(digits) % 2 == 1) == (pty == '9'))
+									found.imsi = digits;
+							}
+
+							mf_again();
+						});
+					});
+				});
+			});
+
+			let read_iccid = () => tx('00A4000C023F00', (b0) => {
+				if (b0 == null)
+					return mf_again();
+
+				tx('00A4000C022FE2', (b1) => {
+					if (b1 == null)
+						return mf_again();
+
+					tx('00B000000A', (hexv) => {
+						if (hexv == null || length(hexv) < 20)
+							return mf_again();
+
+						// EF-ICCID is 10 swapped-BCD bytes, 'F'-padded, with no
+						// length byte (ETSI TS 102 221 13.2): 98 44 05 21 43 65
+						// 87 09 21 F3 is 8944501234567890123
+						let raw = substr(hexv, 0, 20);
+						let iccid = '';
+
+						for (let i = 0; i < length(raw); i += 2)
+							iccid += substr(raw, i + 1, 1) + substr(raw, i, 1);
+
+						iccid = replace(iccid, /F+$/, '');
+
+						if (!match(iccid, /^[0-9]{18,20}$/)) {
+							log('warn', sprintf('rsim %s: the EF-ICCID read answered something that is not an ICCID (%s...) — the identity is not published',
+								s.ref, substr(iccid, 0, 6)));
+							return mf_again();
+						}
+
+						found.iccid = iccid;
+
+						// the IMSI from the reader wins when it sent one
+						if (card.imsi != null)
+							return mf_again();
+
+						tx('00A4000C022F00', (b2) => (b2 == null) ? mf_again() : read_imsi(1));
+					});
+				});
+			});
+
+			// held apart from `busy`, which is the APDU pump's own: the
+			// read must not depend on how the pump uses it
+			s.reading = gen;
+			read_iccid();
 		});
 	};
 
 	// APDUs go to the card one at a time, in the order the modem sent them
-	let pump_apdu;
 	pump_apdu = (s) => {
-		if (s.busy || !length(s.queue) || s.state == 'failed' || !s.rpc)
+		if (s.busy || s.reading != null || !length(s.queue) || s.state == 'failed' || !s.rpc)
 			return;
 
 		let a = shift(s.queue);
@@ -2141,6 +2660,35 @@ function create(deps)
 			log('debug', sprintf('rsim %s: apdu %d INS %02X -> SW %s, %d bytes, %d ms', s.ref,
 				a.apdu_id, a.command[1] ?? 0, s.last_sw, length(resp) - 2, ms));
 
+			// Track the card's remaining PIN attempts: every VERIFY (INS
+			// 20) response carries them in SW 63CX (X = remaining). A
+			// successful verify (9000) resets to 3 — the card is open.
+			// P2 says WHICH password was verified — 00/01 is the (first)
+			// PIN across both card generations (GSM 11.11 CHV1, TS 31.102
+			// PIN1); 81 is the second (fixed dialing). A refused PIN2 says
+			// nothing about OUR PIN's counter, so it is not tracked —
+			// without the filter, a burned PIN2 elsewhere would block the
+			// PIN1 entry here.
+			if ((a.command[1] ?? 0) == 0x20 && (a.command[3] ?? 0) <= 1) {
+				if (s.last_sw == '9000')
+					s.pin_count = 3;
+				else if (substr(s.last_sw, 0, 2) == '63') {
+					// 63Cx: the count is the LOW NIBBLE of SW2 (63C1 = one
+					// attempt left) — read as a NUMBER: hexdec() is a hex
+					// to BINARY string function here, and the whole SW2
+					// would read "C1" as 193 attempts
+					s.pin_count = int(substr(s.last_sw, 3, 1), 16);
+
+					// a VERIFY carrying the PIN we entered, while that entry
+					// is out: the card refused it. Compared byte for byte —
+					// a VERIFY of some other PIN (the modem's cached one)
+					// says nothing about ours; one without data only asks
+					// the count
+					if (s.pin_entering && uc(hexs(slice(a.command, 5, 5 + (a.command[4] ?? 0)))) == s.pin_verify_data)
+						s.pin_verify_refused = true;
+				}
+			}
+
 			for (let seg in segments(resp))
 				s.client?.request('APDU', { status: 0, slot: s.cfg.slot, apdu_id: a.apdu_id, ...seg },
 					(e) => e ? log('warn', sprintf('rsim %s: modem refused apdu %d answer: %J', s.ref, a.apdu_id, e)) : null,
@@ -2165,6 +2713,7 @@ function create(deps)
 
 			s.state = 'connected';
 			s.card_failed = null;
+			s.modem_had = true;
 			log('notice', sprintf('rsim %s: the modem connected to the remote card (slot %d)', s.ref, s.cfg.slot));
 			card_up(s, 'power_up');
 
@@ -2269,6 +2818,16 @@ function create(deps)
 				// its wwand_sim, not in the status (the password)
 				delete i.sim;
 				s.reader_info = i;
+
+				// the reader's card identity, for the core: the modem's own
+				// identity reads (UIM EF, DMS cache, AT) cannot see a card
+				// that rides a reader session — it never appears in the
+				// modem's UIM slots (`wwandctl slots` shows the active remote
+				// slot as absent while its APDU session runs; RG502Q-EA,
+				// 2026-11-14). sim.uc's unlock and read_identity adopt it.
+				publish_card(ref, { iccid: i.iccid ?? null, imsi: i.imsi ?? null });
+				s.card_iccid = (i.iccid != null && i.iccid != '') ? sprintf('%s', i.iccid) : s.card_iccid;
+
 				keep_settings(ref, ev.iccid, ev.sim);
 				return;
 			}
@@ -2276,6 +2835,9 @@ function create(deps)
 			if (ev.event == 'removed') {
 				log('notice', sprintf('rsim %s: card removed from the reader', ref));
 				s.atr = null;
+				// the next card is not this one: its identity — and the PIN
+				// bound to it — start over
+				s.card_iccid = null;
 				// nothing for that card is answered any more; the modem
 				// stays connected and powers the next card up itself
 				s.card_gen++;
@@ -2524,6 +3086,10 @@ function create(deps)
 		s.state = 'failed';
 		s.queue = [];
 
+		// the reader card is gone: withdraw the identity published for it,
+		// or the core would keep adopting a card the modem no longer has
+		publish_card(s.ref, null);
+
 		let c = s.client;
 
 		s.client = null;
@@ -2599,6 +3165,10 @@ function create(deps)
 		// every 10 s per modem (plugins.uc): bring the session in line with
 		// the configuration and the modem's life
 		tick: (ref, ext) => {
+			// the PIN the card may ask for (option pincode, the modem's own —
+			// the core's unlock never sees this card, so it is entered here)
+			pins[ref] = ext?.pincode ?? null;
+
 			let rs = resolve(ext);
 			let cfg = rs.cfg;
 			let s = sessions[ref];
@@ -2928,6 +3498,20 @@ function create(deps)
 
 			if (rs.error)
 				return { label: 'remote SIM', text: rs.error, level: 'error' };
+
+			// a PIN the card refused: never tried again until the pin
+			// changes or `pin-clear` — say so, or the silence reads as a
+			// broken reader
+			{
+				let ps = sessions[ref];
+				let pp = ps ? pin_of(ps) : null;
+				let pk = ps ? (iccid_digits(ps.card_iccid) || sprintf('reader:%s', ps.cfg.reader)) : null;
+
+				if (pp && pk && pin_ledger_of()[pk]?.pin == pp.pin)
+					return { label: 'remote SIM', level: 'error',
+					         text: sprintf('the card%s refused the configured PIN — not tried again; fix the pin, then `wwandctl rsim %s pin-clear`',
+					                       ps.card_iccid ? sprintf(' %s…', substr(iccid_digits(ps.card_iccid), 0, 6)) : '', ref) };
+			}
 
 			let l = lend_of(ref);
 
@@ -3333,6 +3917,46 @@ function create(deps)
 				});
 			},
 
+			// the refused-PIN ledger: forget every refused (card, PIN)
+			// pair — the operator's explicit "I fixed the pin", the only
+			// way back in besides changing the configured pin itself
+			pin_clear: (ref, ext, args, cb) => {
+				let l = pin_ledger_of();
+				let n = length(keys(l));
+
+				for (let k in keys(l))
+					delete l[k];
+
+				pin_ledger_save();
+
+				for (let other, os in sessions)
+					os.pin_bad = false;
+
+				log('notice', sprintf('rsim %s: refused-PIN ledger cleared (%d) — the next card power-up tries again', ref, n));
+				cb(null, { ok: true, cleared: n });
+			},
+
+			// one-shot: the operator asks for exactly one PIN entry
+			// despite the guards (ledger, retry count) — their vouch
+			pin_force: (ref, ext, args, cb) => {
+				let found = false;
+
+				for (let other, os in sessions) {
+					if (os.ref != ref)
+						continue;
+
+					os.pin_force = true;
+					os.pin_bad = false;  // release the session latch too
+					found = true;
+				}
+
+				if (!found)
+					return cb({ error: 'no_session' });
+
+				log('notice', sprintf('rsim %s: pin-force armed — the next card offering enters the configured PIN once regardless of the ledger or retry count', ref));
+				cb(null, { ok: true });
+			},
+
 			status: (ref, ext, args, cb) => {
 				let s = sessions[ref];
 				let rs = resolve(ext);
@@ -3495,6 +4119,12 @@ return {
 	           // slot, an eSIM profile) and back after
 	           'rsim_lend_switch',
 	           // a named SIM reader (config wwand_simreader) instead of the above
-	           'rsim' ],
+	           'rsim',
+	           // the modem's own option, read here too: the PIN of the card it
+	           // runs remotely — that card never reaches the core's unlock
+	           // (it does not appear in the modem's UIM slots), so the plugin
+	           // enters it: once per card power-up, never retried on a
+	           // refusal (pin_offer)
+	           'pincode' ],
 	create: create,
 };

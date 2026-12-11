@@ -21,6 +21,10 @@ else
 	MODPATH="/usr/lib/ucode/*.so"
 fi
 
+# the e2e test lends a card on a pseudo-terminal; rsim-card takes one only
+# with this (helper/src/sysio.h rsim_port_name_ok)
+export RSIM_TEST_PTY=1
+
 OVL="$(mktemp -d)"
 trap 'rm -rf "$OVL"' EXIT
 mkdir "$OVL/wwand"
@@ -48,7 +52,7 @@ for t in "$TESTDIR"/test_*.uc; do
 	out=$(cd "$TESTDIR" && "$UCODE" -L "$MODPATH" -L "$WWAND_SRC/io/build-host/*.so" \
 		-L "$OVL/*.uc" "$t" 2>&1) || true
 	printf '%s\n' "$out"
-	printf '%s\n' "$out" | grep -qE '^test_[a-z_]+: [0-9]+ checks, 0 failures$' || rc=1
+	printf '%s\n' "$out" | grep -qE '^test_[a-z0-9_]+: [0-9]+ checks, 0 failures$' || rc=1
 done
 
 # the LuCI page, run in node against stand-ins for LuCI's modules

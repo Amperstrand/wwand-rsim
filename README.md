@@ -21,8 +21,11 @@ Design notes: [docs/plan.md](docs/plan.md).
 > RM520N-GL (MBIM, through the QMI passthrough); the switch write is also
 > HW-verified on the Foxconn T99W373 (Dell DW5932e, Snapdragon X62), where
 > the modem keeps UIM Remote off by default. On a Qualcomm modem from a maker
-> whose EFS command wwand-rsim does not know, UIM Remote has to be on in its
-> firmware already — untested, **tbd**; so are Telit/u-blox SAP client modes
+> whose EFS command wwand-rsim does not know, `enable --reset` falls back to
+> the modem's DIAG port through [qfenix](https://github.com/iamromulan/qfenix)
+> (package `qfenix`; not yet proven on hardware, **tbd** — Quectel firmware
+> refuses EFS item access over DIAG, so it is for other makers); without it, UIM Remote has
+> to be on in its firmware already. So are Telit/u-blox SAP client modes
 > and Osmocom SIMtrace2 card emulation: [docs/modems.md](docs/modems.md).
 > The card *source* is not
 > limited this way: a reader, a phone, or a Huawei, MeiG or other modem that
@@ -85,6 +88,64 @@ Options on the `wwand_modem` section: `rsim_reader` (`phoenix:<tty>` or
 (`off|local`, what it runs on while the remote SIM is not connected — see
 below), and for Phoenix readers `rsim_clock` (kHz, 3579), `rsim_reset`
 (`auto|rts|rts_inv|dtr|dtr_inv`), `rsim_detect` (`none|cts|dsr|cd`).
+
+A remote card that needs its PIN: the PIN comes either from a
+`wwand_sim` section bound to that card's ICCID (`option pincode` on
+`config wwand_sim`, matched on its `option iccid` — the whole number, as the core matches it for its
+own unlock; a PIN bound to one card is never offered to another) or,
+for cards without a section or whose section has no pincode, from the modem's own `option pincode` (the core's precedence too).
+Once the card is offered and `AT+CPIN?` answers `SIM PIN`, `AT+CPIN="<pin>"`
+is sent **once per card power-up** (a PIN that is not 4-8 digits is never
+sent). No entry is ever retried on an error
+that may have reached the card — each blind attempt burns one of the
+card's three, and the third ends in PUK: whatever the answer, the session
+does not enter it again. A **refusal by the card** — `CME ERROR: 16`
+(incorrect password), `CME ERROR: 12` (the refusal spent the last
+attempt), or the modem's VERIFY with that PIN answered `63Cx` — is
+**never tried again, by any later session or reboot either**: the
+refusal is kept in a small ledger under `/etc/wwand/rsim/pin-refused`,
+keyed by the card's ICCID (or the reader, where no identity is known),
+holding the refused pin — the same secret the config carries, on the
+same box. The next power-up with the *same* pin asks nothing and says so
+in the log and the status; a *changed* pin gets its own one chance, and
+`wwandctl rsim <modem> pin-clear` is the operator's explicit way back
+in. Without the ledger, every reboot would quietly spend another of
+the card's attempts on the same wrong PIN. Any other failure — a timeout,
+`CME ERROR: 3`, a bare `ERROR` — may never have reached the card, so it
+is logged as an unknown outcome and not written there: recorded as a
+refusal, the right PIN would stay blocked for good. A card asking for its PUK is
+never sent anything (unblock it off-router), and a card whose PIN is
+asked but none is configured for it is not guessed at. After a
+successful entry the plugin asks the core to resume a modem that had
+stopped for want of a card (`deps.retry_sim`). The card's identity
+reaches the core through `deps.reader_card`; both need wwand 1.10.0_pre44
+or later (ddimension/wwand#97) — an older core gets no identity for a
+remote card, and the log says so. A reader that sends no identity of
+its own (a phone relay, the Bluetooth helper) gets it read through the
+channel before the card is offered to the modem: the ICCID from EF-ICCID,
+then the IMSI from EF-IMSI in the USIM application that EF-DIR names. A
+card with its PIN on refuses the IMSI until the PIN is verified, so there
+only the ICCID is published. Hardware-proven
+2026-11-21 on the bench chain (a Pixel 10's PIN-enabled SIM over
+Bluetooth SAP to an NR7101/RG502Q-EA): one entry per card power-up
+across three offerings, HOME registration on the card's network, the
+PIN never logged.
+
+Why the ledger, in one paragraph: the card's retry counter is a one-way
+ratchet that only a correct entry resets, and it cannot even be read
+over AT on every firmware (the RG502Q answers `AT+CPINR` with ERROR);
+the manager ecosystem — ModemManager, oFono — therefore stores no PIN
+to enter at all and leaves verification to explicit calls, and where a
+stored PIN does meet a modem it has reached the wrong SIM
+(openwrt/packages#28540: a proto-held PIN delivered to whichever modem
+`-i any` resolved to, and re-sent at every setup retry). Auto-entering
+a configured PIN is this plugin's headless choice, so it carries the
+memory that choice obliges: a refused pair is refused forever. The rule
+generalizes to any automation that sends a credential: bind the
+credential to the identity it belongs to (it cannot reach the wrong
+device), latch the attempt before it leaves (a lost answer cannot be
+retried blind), and remember refusals across restarts (a wrong
+credential fails once, loudly — not quietly forever).
 
 Readers: `phoenix:<tty>` (a Phoenix/Smartmouse serial reader with switches),
 `wbsm:[USB serial]` (WB Electronics Smartmouse USB: clock and mode set by
@@ -233,23 +294,34 @@ command="rsim-card --serve 'bt:AA:BB:CC:DD:EE:FF' 'wwand:iccid:8949…'",no-pty,
 
 `rsim-card --serve` runs only wwand-rsim's own calls — rsim-card for the
 readers listed (fnmatch patterns, where `*` does not cross a `/`:
-`at:/dev/ttyUSB*`; none: any), its `--list` (with readers listed: their rows
+`at:/dev/ttyUSB*`; none: any — which `ssh-key` never prints: for a machine
+nothing is configured for yet it prints `'<reader>'`, which serves nothing
+until it is replaced), its `--list` (with readers listed: their rows
 only — not the other cards of that machine, their ICCIDs and settings), and
 on a wwand router `wwandctl rsim proxy` for `wwand:<modem>` /
 `wwand:iccid:<ICCID>` targets listed — split into words and exec'd, never
 through a shell. Only rsim-card's own options pass. An `rspro:` reader is
 never served (it would make that machine connect to any host it is told);
 a SIM bank is reached from the router directly. A reader that names a
-path (`at:`, `phoenix:`) has to be, under `--serve`, a path under `/dev`
-that resolves to `/dev/tty*`, `/dev/rfcomm*` or `/dev/pts/*` and is a
-character device; rsim-card itself, `--serve` or not, opens only a serial
-port (a character device that is a tty): named a file, it would read it out
-and write AT commands over it. It is
+path (`at:`, `phoenix:`) has to be a serial port (`/dev/tty<name>`,
+`/dev/rfcomm*`) that is not somebody's terminal — not another login's
+`/dev/pts/N`, a virtual console, the system console (`/dev/ttyMSM0` on the
+Chateau), nor a port a getty or a login holds — checked by `--serve` and again
+by rsim-card itself on the port it opened, so `wwandctl rsim test` and the
+LuCI *Test* go by it too. Named a file it would read it out and write AT
+commands over it; named somebody's terminal it would read the keystrokes typed
+there. It is
 part of rsim-card, so it works on a PC with nothing but rsim-card as well as
 on a wwand router. `wwandctl rsim scan user@host` says what is wrong when a
 machine does not answer: no key yet, key not accepted (and the line to put
 there), a restricted key that does not allow the call, rsim-card missing,
 a changed host key, not reachable.
+
+**A lent eUICC is lent whole.** In either mode (SIM Access or APDU) the
+borrower sends the card any APDU — the proxy passes them on unfiltered — the
+eUICC's own commands (ES10) included: it can list, enable,
+disable and **delete** the eSIM profiles on it, not only use the one that
+runs. Lend an eUICC only to a router you would hand the card itself.
 
 **A reader on another machine:** `rsim_reader 'ssh:<user>@<host>:<reader>'`
 runs the helper there over SSH, e.g. `ssh:rsim@pc.lan:wbsm:`. On the router,
