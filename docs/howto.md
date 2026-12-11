@@ -16,6 +16,7 @@ run on a remote card at all is in [modems.md](modems.md).
 Contents:
 
 - [The pieces](#the-pieces)
+- [Which sections to chain, for a few real setups](#which-sections-to-chain-for-a-few-real-setups)
 - [First: switch UIM Remote on in the client modem](#first-switch-uim-remote-on-in-the-client-modem)
 - [Finding a source: scan and test](#finding-a-source-scan-and-test)
 - [1. A reader on the router itself](#1-a-reader-on-the-router-itself) — Smartmouse USB, Phoenix serial, PC/SC
@@ -26,6 +27,28 @@ Contents:
 - [6. A modem on another wwand router (`wwand:`)](#6-a-modem-on-another-wwand-router-wwand)
 - [7. A card in an osmo-remsim SIM bank (`rspro:`)](#7-a-card-in-an-osmo-remsim-sim-bank-rspro)
 - [Checking any setup](#checking-any-setup)
+
+## Which sections to chain, for a few real setups
+
+Each setup is a combination of a card source (a section below) and where it
+runs. These are the ones asked about most; the sections they name carry the
+detail.
+
+| Setup | Sections |
+|---|---|
+| Phone's SIM lent to the router next to it, over Bluetooth | 3 (and 2, if the Bluetooth end is a PC beside the phone) |
+| A phone's *data* reaching the router, rather than its SIM | none — see the note below |
+| A card in a reader on a laptop, lent to the router | 1 (which reader) + 2 (the SSH link) |
+| One router borrowing another's SIM over the network | 6 on the borrowing side; the lending side needs `wwand-rsim-provider` |
+| Two routers, both wwand, over a cable | 6 |
+
+**A phone's card and a phone's internet are different things.** `bt:` lends
+the SIM: the client modem registers on the phone's subscription itself, and
+the phone has no network of its own while it is lent. If what you want is the
+router reaching the internet *through* the phone, that is a plain uplink —
+the phone shares its connection over a Wi-Fi hotspot, USB tethering or a
+Bluetooth PAN — and wwand-rsim is not part of it. Choose by which of the two
+you actually need; they are not interchangeable.
 
 ## The pieces
 
