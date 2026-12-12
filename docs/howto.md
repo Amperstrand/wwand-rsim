@@ -346,6 +346,38 @@ flowchart LR
   A5 (2016)). On the first connection the phone asks whether this device may
   use its SIM — allow it permanently; that first connection gives up after
   60 s.
+
+  **Check before pairing, not after.** SAP is optional in AOSP and a ROM that
+  strips optional profiles may not have it at all, in which case no amount of
+  pairing will help. Once the phone is paired, one command answers it:
+
+  ```sh
+  bluetoothctl info AA:BB:CC:DD:EE:FF | grep 0000112d
+  ```
+
+  `0000112d` is the SIM Access Profile UUID. No output means the phone does not
+  offer it — stop there.
+
+- **Hardened ROMs are the likely failure.** GrapheneOS reduces its
+  proximity attack surface on purpose: optional radios and scanning are off by
+  default, and what the system advertises is limited. Two consequences seen on
+  hardware, both of which look like faults elsewhere:
+
+  - The phone is **not discoverable** from another machine's scan. Pairing has
+    to be started *from the phone* (Connected devices → Pair new device) or the
+    other side is told "device not available".
+  - An **automatic Bluetooth shut-off** exists under
+    *Settings → Security & privacy → Exploit protection → Turn off Bluetooth
+    automatically*. It defaults to a short timeout, so a phone that paired
+    minutes ago is gone — and the same setting exists for Wi-Fi, which makes a
+    hotspot appear to drop and return.
+
+  Whether GrapheneOS ships the SAP server at all is **not known**: neither this
+  repository nor its docs carry a GrapheneOS result either way, and a stock
+  Pixel needed a hidden-API workaround (`profile_supported_sap`), which is
+  precisely the surface a hardened ROM removes. Treat SAP on a hardened ROM as
+  unverified and test it with the UUID command above before planning around it.
+
 - **The machine running rsim-card:** a kernel with Bluetooth and RFCOMM,
   BlueZ's `bluetoothd` running, the phone paired and trusted:
 
@@ -353,6 +385,18 @@ flowchart LR
   bluetoothctl pair AA:BB:CC:DD:EE:FF
   bluetoothctl trust AA:BB:CC:DD:EE:FF
   ```
+
+  The adapter must also be **pairable**, which is not the default everywhere
+  (measured on Ubuntu 24.04 with BlueZ 5.72: `Pairable: no`, so a scan worked
+  and every pairing was refused):
+
+  ```sh
+  bluetoothctl pairable on
+  bluetoothctl show | grep -E 'Pairable|Discoverable'
+  ```
+
+  `Discoverable` expires (`DiscoverableTimeout`, 180 s by default) — a machine
+  that was discoverable a minute ago may not be now.
 
   rsim-card does no pairing and uses no BlueZ library, only kernel sockets.
   It must run as root in the **init network namespace** (Bluetooth sockets

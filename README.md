@@ -184,9 +184,21 @@ What the phone needs: the SIM Access Profile *server*. Stock Android has it,
 but most vendors build it switched off (`profile_supported_sap`); Samsung
 and some other phones sold for cars ship it on. With it, the phone asks once
 whether this device may use its SIM (allow it permanently — the first
-connection gives up after 60 s). What this machine needs: a kernel with
+connection gives up after 60 s). Whether a profile is offered at all is
+answerable in one command once the phone is paired:
+`bluetoothctl info <address> | grep 0000112d` (the SAP UUID); no output means
+it is not there and no pairing will help. Hardened ROMs are the case to check
+first — GrapheneOS reduces its proximity attack surface by default, so its
+phones are not discoverable from another machine's scan (pairing must start on
+the phone) and an automatic Bluetooth shut-off timer lives under *Security &
+privacy → Exploit protection*. No GrapheneOS SAP result is recorded here yet,
+and a stock Pixel needed a hidden-API workaround; treat it as unverified —
+see the note under the Bluetooth how-to. What this machine needs: a kernel with
 Bluetooth and RFCOMM, BlueZ (`bluetoothd`) running with the phone paired
-and trusted (`bluetoothctl pair|trust <address>`) — rsim-card itself uses
+and trusted (`bluetoothctl pair|trust <address>`), and the adapter made
+pairable (`bluetoothctl pairable on` — it is not the default everywhere;
+BlueZ 5.72 on Ubuntu 24.04 reports `Pairable: no`, which refuses every
+pairing while scans still work). rsim-card itself uses
 only kernel sockets, no BlueZ library. On OpenWrt `/var/lib/bluetooth` is in
 RAM: a pairing is gone after a reboot unless that directory is kept.
 A dropped link (phone out of range, SIM access switched off on the phone)
